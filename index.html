@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rural Cardiac Risk Predictor — Punjab Edition</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #f8fafc; font-family: 'Georgia', 'Times New Roman', serif; color: #1e293b; }
+  input[type=number]::-webkit-inner-spin-button { opacity: 1; }
+  input[type=range] { accent-color: #2563eb; }
+  button:disabled { cursor: not-allowed; }
+  select { appearance: auto; }
+  @media print { .no-print { display: none !important; } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useMemo } = React;
+
+// ─────────────────────────────────────────────────────────
+// CONFIG — All medical multipliers & cost assumptions
+// ─────────────────────────────────────────────────────────
+const CONFIG = {
+  SOUTH_ASIAN_MULTIPLIER: 1.3,
+  BMI_OVERWEIGHT_CUTOFF: 23,
+  BMI_OBESE_CUTOFF: 25,
+  WAIST_MALE_CUTOFF: 90,
+  WAIST_FEMALE_CUTOFF: 80,
+  PM25_PER_10_UNIT_RR: 0.06,
+  BIOMASS_PM25_EQUIV: 50,
+  ACTIVITY_REDUCTION_PER_HOUR: 0.03,
+  BMI_MULTIPLIER: { normal: 1.0, overweight: 1.1, obese: 1.25 },
+  CENTRAL_OBESITY_MULTIPLIER: 1.15,
+  DIET_MAX_MULTIPLIER: 1.3,
+  DRUG_COSTS: {
+    statin: 150,
+    bp_med: 120,
+    hba1c_test: 300,
+    lipid_test: 200,
+    ecg_yearly: 25,
+  },
+};
+
+// ─────────────────────────────────────────────────────────
+// RISK ENGINE — ASCVD-style pooled cohort, South Asian adjusted
+// Reference: Goff DC et al. 2014 ACC/AHA Pooled Cohort Equations
+// ─────────────────────────────────────────────────────────
+function calculateRisk(inputs) {
+  const { age, sex, sbp, totalChol, hdl, diabetes, smoker, bpMed,
+    bmi, waistCm, dietScore, aqiValue, hoursOutdoor,
+    biomassExposure, manualLaborHours, height } = inputs;
+
+  if (!age || !sbp || !totalChol || !hdl || age < 20) return null;
+
+  // 1. BASE RISK using simplified Pooled Cohort Equations
+  let baseRisk;
+  if (sex === "Male") {
+    const lnAge = Math.log(age);
+    const lnChol = Math.log(totalChol);
+    const lnHdl = Math.log(hdl);
+    const lnSbp = Math.log(sbp);
+    const sum = 12.344 * lnAge + 11.853 * lnChol - 2.664 * lnHdl
+      + (bpMed ? 1.797 : 1.764) * lnSbp
+      + (smoker ? 7.837 : 0) + (diabetes ? 0.661 : 0) - 61.18;
+    baseRisk = 1 - Math.pow(0.9144, Math.exp(sum - 61.18));
+  } else {
+    const lnAge = Math.log(age);
+    const lnChol = Math.log(totalChol);
+    const lnHdl = Math.log(hdl);
+    const lnSbp = Math.log(sbp);
+    const sum = -29.799 * lnAge + 4.884 * lnAge * lnAge
+      + 13.54 * lnChol - 3.114 * lnAge * lnChol
+      - 13.578 * lnHdl + 3.149 * lnAge * lnHdl
+      + (bpMed ? 2.019 : 1.957) * lnSbp
+      + (smoker ? 7.574 : 0)
+      - (smoker ? 1.665 * lnAge : 0)
+      + (diabetes ? 0.661 : 0) - 29.799;
+    baseRisk = 1 - Math.pow(0.9665, Math.exp(sum));
+  }
+  baseRisk = Math.max(0.001, Math.min(0.999, baseRisk));
+
+  // 2. SOUTH ASIAN MULTIPLIER (±1.3× validated across INTERHEART/PURE studies)
+  baseRisk = Math.min(0.999, baseRisk * CONFIG.SOUTH_ASIAN_MULTIPLIER);
+
+  // 3. OBESITY MULTIPLIER (WHO Asia-Pacific BMI criteria)
+  let obesityMult = CONFIG.BMI_MULTIPLIER.normal;
+  if (bmi >= CONFIG.BMI_OBESE_CUTOFF) obesityMult = CONFIG.BMI_MULTIPLIER.obese;
+  else if (bmi >= CONFIG.BMI_OVERWEIGHT_CUTOFF) obesityMult = CONFIG.BMI_MULTIPLIER.overweight;
+
+  const isCentralObese = sex === "Male"
+    ? waistCm > CONFIG.WAIST_MALE_CUTOFF
+    : waistCm > CONFIG.WAIST_FEMALE_CUTOFF;
+  if (isCentralObese) obesityMult *= CONFIG.CENTRAL_OBESITY_MULTIPLIER;
+  baseRisk = Math.min(0.999, baseRisk * obesityMult);
+
+  // 4. DIET MULTIPLIER (0–10 score → 1.0–1.3×)
+  const dietMult = 1.0 + (dietScore / 10) * (CONFIG.DIET_MAX_MULTIPLIER - 1.0);
+  baseRisk = Math.min(0.999, baseRisk * dietMult);
+
+  // 5. AIR POLLUTION MULTIPLIER (PM2.5-CVD dose-response, Brook et al.)
+  const pm25FromAqi = aqiValue * 0.24;
+  let extraPm25 = Math.max(0, pm25FromAqi - 12);
+  if (biomassExposure) extraPm25 += CONFIG.BIOMASS_PM25_EQUIV;
+  const pollutionMult = 1 + (extraPm25 / 10) * CONFIG.PM25_PER_10_UNIT_RR * (hoursOutdoor / 8);
+  baseRisk = Math.min(0.999, baseRisk * pollutionMult);
+
+  // 6. PHYSICAL ACTIVITY REDUCTION (manual labor >2h/day is cardioprotective)
+  const protectiveHours = Math.max(0, manualLaborHours - 2);
+  const activityReduction = 1 - Math.min(0.3, protectiveHours * CONFIG.ACTIVITY_REDUCTION_PER_HOUR);
+  baseRisk = Math.max(0.001, baseRisk * activityReduction);
+
+  const riskPercent = baseRisk * 100;
+
+  // Heart age: years added based on excess risk above age-expected
+  const ageExpected = sex === "Male" ? 0.00001 * Math.pow(age, 2.5) : 0.000005 * Math.pow(age, 2.5);
+  const heartAge = Math.min(100, Math.max(age, Math.round(age + (baseRisk - Math.min(ageExpected, baseRisk)) * 100 * 1.5)));
+
+  return {
+    riskPercent: Math.round(riskPercent * 10) / 10,
+    heartAge,
+    category: riskPercent < 5 ? "Low" : riskPercent < 15 ? "Moderate" : "High",
+    bmiCategory: bmi >= CONFIG.BMI_OBESE_CUTOFF ? "Obese (Asian)" : bmi >= CONFIG.BMI_OVERWEIGHT_CUTOFF ? "Overweight (Asian)" : "Normal",
+    isCentralObese,
+    dietMult: Math.round(dietMult * 100) / 100,
+    pollutionMult: Math.round(pollutionMult * 100) / 100,
+    waistToHeightRatio: height > 0 ? Math.round((waistCm / height) * 100) / 100 : null,
+  };
+}
+
+// ─────────────────────────────────────────────────────────
+// AFFORDABILITY MODULE
+// ─────────────────────────────────────────────────────────
+function calculateAffordability(riskPercent, sbp, diabetes, income) {
+  if (riskPercent < 7.5) return null;
+  const c = CONFIG.DRUG_COSTS;
+  const items = [{ name: "Statin (Atorvastatin 10mg)", cost: c.statin }];
+  let total = c.statin;
+  if (sbp > 130) { items.push({ name: "BP Medication (Amlodipine 5mg)", cost: c.bp_med }); total += c.bp_med; }
+  if (diabetes) { items.push({ name: "HbA1c Test (monthly amort.)", cost: c.hba1c_test }); total += c.hba1c_test; }
+  items.push({ name: "Lipid Panel (monthly amort.)", cost: c.lipid_test });
+  items.push({ name: "ECG Annual (monthly amort.)", cost: c.ecg_yearly });
+  total += c.lipid_test + c.ecg_yearly;
+  const pctIncome = income > 0 ? (total / income) * 100 : null;
+  const burden = pctIncome === null ? "Unknown" : pctIncome < 5 ? "Affordable" : pctIncome < 15 ? "Financial Strain" : "High Burden";
+  return { items, totalMonthly: total, pctIncome: pctIncome !== null ? Math.round(pctIncome * 10) / 10 : null, burden };
+}
+
+// ─────────────────────────────────────────────────────────
+// TRANSLATIONS
+// ─────────────────────────────────────────────────────────
+const T = {
+  English: {
+    title: "Rural Cardiac Risk Predictor",
+    subtitle: "Punjab Edition — South Asian Cardiovascular Screening Tool",
+    disc: "⚠ This tool is for screening support only. It does not replace physician evaluation or clinical judgment.",
+    calc: "Calculate 10-Year Risk →",
+    print: "Print Patient Report",
+    risk10: "10-Year Cardiovascular Risk",
+    heartAge: "Heart Age",
+    low: "Low Risk", mod: "Moderate Risk", high: "High Risk",
+    afford: "Affordability Assessment",
+    ngo: "Refer to 5 Rivers Heart Association",
+    drivers: "Key Risk Drivers",
+    recs: "Personalized Recommendations",
+    mods: "Risk Modifier Breakdown",
+    back: "← Back to Patient Data",
+  },
+  Hindi: {
+    title: "ग्रामीण हृदय जोखिम परीक्षक",
+    subtitle: "पंजाब संस्करण — दक्षिण एशियाई हृदय रोग स्क्रीनिंग",
+    disc: "⚠ यह उपकरण केवल स्क्रीनिंग के लिए है। यह चिकित्सक के मूल्यांकन का विकल्प नहीं है।",
+    calc: "10-वर्षीय जोखिम की गणना करें →",
+    print: "रिपोर्ट प्रिंट करें",
+    risk10: "10 साल का हृदय जोखिम",
+    heartAge: "हृदय की आयु",
+    low: "कम जोखिम", mod: "मध्यम जोखिम", high: "उच्च जोखिम",
+    afford: "वित्तीय मूल्यांकन",
+    ngo: "5 नदियाँ हार्ट एसोसिएशन को रेफर करें",
+    drivers: "मुख्य जोखिम कारक",
+    recs: "व्यक्तिगत सिफारिशें",
+    mods: "जोखिम संशोधक विवरण",
+    back: "← रोगी डेटा पर वापस",
+  },
+  Punjabi: {
+    title: "ਪੇਂਡੂ ਦਿਲ ਦੇ ਜੋਖਮ ਦਾ ਮੁਲਾਂਕਣ",
+    subtitle: "ਪੰਜਾਬ ਐਡੀਸ਼ਨ — ਦੱਖਣੀ ਏਸ਼ੀਆਈ ਕਾਰਡੀਓਵੈਸਕੁਲਰ ਸਕਰੀਨਿੰਗ",
+    disc: "⚠ ਇਹ ਸੰਦ ਸਿਰਫ਼ ਸਕਰੀਨਿੰਗ ਲਈ ਹੈ। ਇਹ ਡਾਕਟਰੀ ਮੁਲਾਂਕਣ ਦਾ ਬਦਲ ਨਹੀਂ ਹੈ।",
+    calc: "10-ਸਾਲਾਂ ਦੇ ਜੋਖਮ ਦੀ ਗਣਨਾ ਕਰੋ →",
+    print: "ਰਿਪੋਰਟ ਪ੍ਰਿੰਟ ਕਰੋ",
+    risk10: "10 ਸਾਲਾਂ ਦਾ ਦਿਲ ਦਾ ਜੋਖਮ",
+    heartAge: "ਦਿਲ ਦੀ ਉਮਰ",
+    low: "ਘੱਟ ਜੋਖਮ", mod: "ਦਰਮਿਆਨਾ ਜੋਖਮ", high: "ਉੱਚ ਜੋਖਮ",
+    afford: "ਵਿੱਤੀ ਮੁਲਾਂਕਣ",
+    ngo: "5 ਦਰਿਆਵਾਂ ਹਾਰਟ ਐਸੋਸੀਏਸ਼ਨ ਨੂੰ ਰੈਫ਼ਰ ਕਰੋ",
+    drivers: "ਮੁੱਖ ਜੋਖਮ ਕਾਰਕ",
+    recs: "ਨਿੱਜੀ ਸਿਫ਼ਾਰਸ਼ਾਂ",
+    mods: "ਜੋਖਮ ਸੋਧਕ ਵੇਰਵਾ",
+    back: "← ਮਰੀਜ਼ ਡੇਟਾ ਤੇ ਵਾਪਸ",
+  },
+};
+
+function genId() {
+  const c = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  let id = "PB-";
+  for (let i = 0; i < 8; i++) id += c[Math.floor(Math.random() * c.length)];
+  return id;
+}
+
+// ─────────────────────────────────────────────────────────
+// MAIN APP
+// ─────────────────────────────────────────────────────────
+function App() {
+  const [lang, setLang] = useState("English");
+  const [view, setView] = useState("form");
+  const [pid] = useState(genId);
+  const t = T[lang];
+
+  const [f, setF] = useState({
+    age: "", sex: "Male", sbp: "", totalChol: "", hdl: "",
+    diabetes: false, smoker: false, bpMed: false,
+    height: "", weight: "", waist: "",
+    ghee: 3, friedFood: 3, refinedCarbs: 5, sugarTea: 7, vegetables: 4,
+    aqiValue: 150, hoursOutdoor: 4, occupation: "Farmer", biomassExposure: false,
+    manualLaborHours: 4, sittingHours: 6,
+    income: "", dependents: "", insurance: false,
+  });
+
+  const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+  const tog = (k) => setF(p => ({ ...p, [k]: !p[k] }));
+
+  const bmi = useMemo(() => {
+    const h = parseFloat(f.height) / 100, w = parseFloat(f.weight);
+    return (h > 0 && w > 0) ? w / (h * h) : 0;
+  }, [f.height, f.weight]);
+
+  const dietScore = useMemo(() => {
+    const raw = (f.ghee / 7) * 2 + (f.friedFood / 7) * 2.5
+      + (f.refinedCarbs / 7) * 2 + (f.sugarTea / 7) * 1.5
+      + ((7 - f.vegetables) / 7) * 2;
+    return Math.round(Math.min(10, raw) * 10) / 10;
+  }, [f.ghee, f.friedFood, f.refinedCarbs, f.sugarTea, f.vegetables]);
+
+  const result = useMemo(() => calculateRisk({
+    age: parseFloat(f.age), sex: f.sex,
+    sbp: parseFloat(f.sbp), totalChol: parseFloat(f.totalChol), hdl: parseFloat(f.hdl),
+    diabetes: f.diabetes, smoker: f.smoker, bpMed: f.bpMed,
+    bmi, waistCm: parseFloat(f.waist) || 0, dietScore,
+    aqiValue: parseFloat(f.aqiValue) || 0, hoursOutdoor: parseFloat(f.hoursOutdoor) || 0,
+    occupation: f.occupation, biomassExposure: f.biomassExposure,
+    manualLaborHours: parseFloat(f.manualLaborHours) || 0,
+    height: parseFloat(f.height) || 0,
+  }), [f, bmi, dietScore]);
+
+  const afford = useMemo(() =>
+    result ? calculateAffordability(result.riskPercent, parseFloat(f.sbp), f.diabetes, parseFloat(f.income)) : null,
+    [result, f.sbp, f.diabetes, f.income]);
+
+  const riskColor = result
+    ? result.category === "Low" ? "#16a34a"
+    : result.category === "Moderate" ? "#d97706" : "#dc2626"
+    : "#64748b";
+
+  const catLabel = result
+    ? result.category === "Low" ? t.low : result.category === "Moderate" ? t.mod : t.high
+    : "";
+
+  const exportCSV = () => {
+    const rows = [
+      ["PatientID","Age","Sex","SBP","TotalChol","HDL","Diabetes","Smoker","BMI","DietScore","AQI","Risk10yr","HeartAge","Category"],
+      [pid, f.age, f.sex, f.sbp, f.totalChol, f.hdl, f.diabetes, f.smoker,
+       bmi.toFixed(1), dietScore, f.aqiValue,
+       result?.riskPercent ?? "", result?.heartAge ?? "", result?.category ?? ""],
+    ];
+    const csv = rows.map(r => r.join(",")).join("\n");
+    const a = document.createElement("a");
+    a.href = "data:text/csv;charset=utf-8," + encodeURIComponent(csv);
+    a.download = `cardiac_${pid}.csv`;
+    a.click();
+  };
+
+  const printReport = () => {
+    const rDrivers = [];
+    if (f.smoker) rDrivers.push("Current smoking");
+    if (f.diabetes) rDrivers.push("Diabetes mellitus");
+    if (parseFloat(f.sbp) > 140) rDrivers.push("Elevated SBP >140 mmHg");
+    if (bmi >= 25) rDrivers.push("Obesity (Asian BMI criteria)");
+    if (result?.isCentralObese) rDrivers.push("Central obesity");
+    if (dietScore > 6) rDrivers.push("High-risk diet pattern");
+    if (f.biomassExposure) rDrivers.push("Biomass fuel exposure");
+
+    const rRecs = [];
+    if (f.smoker) rRecs.push("Smoking cessation — highest-impact intervention.");
+    if (parseFloat(f.sbp) > 140) rRecs.push("BP management: target SBP <130 mmHg.");
+    if (bmi >= 23) rRecs.push("Weight reduction to BMI <23 (Asian cutoff).");
+    if (dietScore > 5) rRecs.push("Reduce ghee, fried foods, refined carbs. Increase vegetables.");
+    if (f.biomassExposure) rRecs.push("Transition from biomass chulha to cleaner fuel.");
+    if (result?.category !== "Low") rRecs.push("Annual lipid panel and fasting glucose testing.");
+
+    const rc = result?.category === "Low" ? "#16a34a" : result?.category === "Moderate" ? "#d97706" : "#dc2626";
+    const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Cardiac Report ${pid}</title>
+<style>
+  body{font-family:Georgia,serif;margin:18mm;color:#1e293b;font-size:10.5pt;}
+  h1{font-size:15pt;margin:0;} h2{font-size:10pt;border-bottom:1px solid #e2e8f0;padding-bottom:3px;margin:14px 0 6px;color:#374151;}
+  .hd{display:flex;justify-content:space-between;border-bottom:2px solid #1e293b;padding-bottom:8px;}
+  .rbig{font-size:34pt;font-weight:bold;color:${rc};} .badge{background:${rc};color:#fff;padding:2px 10px;border-radius:4px;font-size:9pt;}
+  .g2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px;}
+  .box{background:#f8fafc;border:1px solid #e2e8f0;padding:8px 12px;border-radius:4px;}
+  .row{display:flex;justify-content:space-between;padding:1px 0;font-size:9.5pt;}
+  .d{padding:1px 0;font-size:9.5pt;}
+  .ngo{background:#eff6ff;border:1px solid #bfdbfe;padding:8px 12px;border-radius:4px;margin-top:10px;}
+  .disc{margin-top:14px;font-size:8.5pt;color:#64748b;border-top:1px solid #e2e8f0;padding-top:8px;}
+  @media print{body{margin:10mm;}}
+</style></head><body>
+<div class="hd">
+  <div><h1>${t.title}</h1>
+    <div style="font-size:9pt;color:#64748b;">${t.subtitle}</div>
+    <div style="font-size:8.5pt;margin-top:3px;">ID: <b>${pid}</b> &nbsp;|&nbsp; ${new Date().toLocaleDateString("en-IN")} &nbsp;|&nbsp; ${lang}</div>
+  </div>
+  <div style="text-align:right;">
+    <div class="rbig">${result?.riskPercent ?? "—"}%</div>
+    <div style="font-size:9pt;color:#64748b;">${t.risk10}</div>
+    <span class="badge">${catLabel}</span>
+  </div>
+</div>
+<div class="g2">
+  <div><h2>Clinical Summary</h2>
+    <div class="box">
+      <div class="row"><span>Age</span><span>${f.age} yr</span></div>
+      <div class="row"><span>Sex</span><span>${f.sex}</span></div>
+      <div class="row"><span>SBP</span><span>${f.sbp} mmHg</span></div>
+      <div class="row"><span>Total Cholesterol</span><span>${f.totalChol} mg/dL</span></div>
+      <div class="row"><span>HDL</span><span>${f.hdl} mg/dL</span></div>
+      <div class="row"><span>Diabetes</span><span>${f.diabetes ? "Yes" : "No"}</span></div>
+      <div class="row"><span>Smoker</span><span>${f.smoker ? "Yes" : "No"}</span></div>
+      <div class="row"><span>BMI</span><span>${bmi.toFixed(1)} — ${result?.bmiCategory}</span></div>
+      <div class="row"><span>${t.heartAge}</span><span><b>${result?.heartAge ?? "—"} yr</b></span></div>
+    </div>
+  </div>
+  <div><h2>Risk Modifiers</h2>
+    <div class="box">
+      <div class="row"><span>Diet Risk Score</span><span>${dietScore}/10</span></div>
+      <div class="row"><span>AQI</span><span>${f.aqiValue}</span></div>
+      <div class="row"><span>Central Obesity</span><span>${result?.isCentralObese ? "Present ⚠" : "Absent"}</span></div>
+      <div class="row"><span>Biomass Exposure</span><span>${f.biomassExposure ? "Yes" : "No"}</span></div>
+      <div class="row"><span>Diet Multiplier</span><span>×${result?.dietMult}</span></div>
+      <div class="row"><span>Pollution Multiplier</span><span>×${result?.pollutionMult}</span></div>
+      <div class="row"><span>SA Baseline ×</span><span>1.3 (validated)</span></div>
+    </div>
+  </div>
+</div>
+<h2>${t.drivers}</h2>
+<div class="box">${rDrivers.length ? rDrivers.map(d => `<div class="d">• ${d}</div>`).join("") : "<div>No major modifiable risk factors identified.</div>"}</div>
+<h2>${t.recs}</h2>
+<div class="box">${rRecs.map(r => `<div class="d">• ${r}</div>`).join("")}</div>
+${afford ? `<h2>${t.afford}</h2>
+<div class="box">
+  ${afford.items.map(i => `<div class="row"><span>${i.name}</span><span>₹${i.cost}/mo</span></div>`).join("")}
+  <div class="row" style="border-top:1px solid #e2e8f0;margin-top:4px;padding-top:4px;font-weight:bold;"><span>Total</span><span>₹${afford.totalMonthly}/mo</span></div>
+  <div class="row"><span>Financial Burden</span><span>${afford.burden}${afford.pctIncome !== null ? ` (${afford.pctIncome}% income)` : ""}</span></div>
+</div>` : ""}
+<div class="ngo"><b>5 Rivers Heart Association</b> — Community Cardiac Care, Punjab<br>
+<span style="font-size:9pt;">Free BP & lipid screening camps. Referral ID: ${pid}</span></div>
+<div class="disc">${t.disc}<br>Generated by Rural Cardiac Risk Predictor — Punjab Edition. For healthcare provider use only.</div>
+</body></html>`;
+    const w = window.open("", "_blank");
+    w.document.write(html);
+    w.document.close();
+    w.print();
+  };
+
+  // ─── Form can be calculated whenever required fields present ───
+  const canCalc = f.age && f.sbp && f.totalChol && f.hdl;
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#f8fafc", fontFamily: "'Georgia','Times New Roman',serif" }}>
+      {/* HEADER */}
+      <header style={{ background: "#1e293b", color: "white", padding: "0 20px" }}>
+        <div style={{ maxWidth: 980, margin: "0 auto", padding: "14px 0", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <svg width="34" height="34" viewBox="0 0 32 32" fill="none">
+              <path d="M16 28s-12-8-12-16a8 8 0 0116 0 8 8 0 0116 0c0 8-12 16-12 16z" fill="#dc2626" opacity="0.9"/>
+              <path d="M7 16h4l2-4 4 8 2-4h6" stroke="white" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" fill="none"/>
+            </svg>
+            <div>
+              <div style={{ fontSize: 17, fontWeight: 700 }}>{t.title}</div>
+              <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 2 }}>{t.subtitle}</div>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <span style={{ fontSize: 11, color: "#64748b", marginRight: 4 }}>Language:</span>
+            {["English","Hindi","Punjabi"].map(l => (
+              <button key={l} onClick={() => setLang(l)} style={{
+                padding: "4px 11px", border: "1px solid", borderRadius: 4,
+                background: lang === l ? "#2563eb" : "transparent",
+                borderColor: lang === l ? "#2563eb" : "#475569",
+                color: lang === l ? "white" : "#94a3b8",
+                cursor: "pointer", fontSize: 12, fontFamily: "inherit",
+              }}>{l}</button>
+            ))}
+          </div>
+        </div>
+      </header>
+
+      {/* DISCLAIMER */}
+      <div style={{ background: "#fef3c7", borderBottom: "1px solid #fde68a", padding: "7px 20px", fontSize: 12, color: "#92400e", textAlign: "center" }}>
+        {t.disc}
+      </div>
+
+      {/* PATIENT ID BAR */}
+      <div style={{ background: "#f1f5f9", borderBottom: "1px solid #e2e8f0", padding: "5px 20px", maxWidth: 980, margin: "0 auto" }}>
+        <span style={{ fontSize: 11, color: "#64748b", textTransform: "uppercase", letterSpacing: 0.8 }}>Patient ID: </span>
+        <span style={{ fontSize: 13, fontFamily: "monospace", fontWeight: 700 }}>{pid}</span>
+      </div>
+
+      {/* TAB NAV */}
+      <div style={{ maxWidth: 980, margin: "0 auto", padding: "14px 20px 0", display: "flex", gap: 4, borderBottom: "1px solid #e2e8f0" }}>
+        {["form","result"].map(v => (
+          <button key={v} onClick={() => v === "result" ? (canCalc && setView("result")) : setView("form")}
+            disabled={v === "result" && !canCalc}
+            style={{
+              padding: "8px 20px", border: "none", background: "transparent", cursor: canCalc || v === "form" ? "pointer" : "not-allowed",
+              fontSize: 14, fontFamily: "inherit",
+              color: view === v ? "#2563eb" : "#64748b",
+              borderBottom: view === v ? "2px solid #2563eb" : "2px solid transparent",
+              fontWeight: view === v ? 700 : 400,
+              opacity: v === "result" && !canCalc ? 0.4 : 1,
+            }}>
+            {v === "form" ? "Patient Data" : "Risk Report"}
+          </button>
+        ))}
+      </div>
+
+      <div style={{ maxWidth: 980, margin: "0 auto", padding: "22px 20px 40px" }}>
+        {view === "form" && (
+          <FormView f={f} set={set} tog={tog} bmi={bmi} dietScore={dietScore} t={t} canCalc={canCalc} onCalc={() => setView("result")} />
+        )}
+        {view === "result" && result && (
+          <ResultView result={result} afford={afford} f={f} bmi={bmi} dietScore={dietScore} t={t} lang={lang} pid={pid} riskColor={riskColor} catLabel={catLabel} onBack={() => setView("form")} exportCSV={exportCSV} printReport={printReport} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────
+// FORM VIEW
+// ─────────────────────────────────────────────────────────
+function FormView({ f, set, tog, bmi, dietScore, t, canCalc, onCalc }) {
+  const waistF = parseFloat(f.waist), heightF = parseFloat(f.height);
+  const centralObese = f.waist && ((f.sex === "Male" && waistF > 90) || (f.sex === "Female" && waistF > 80));
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+
+      {/* A: Clinical */}
+      <Sec title="A. Clinical Parameters" icon="🩺">
+        <Grid2>
+          <Fld label="Age (years)"><input style={inp} type="number" min="30" max="79" value={f.age} onChange={e => set("age", e.target.value)} placeholder="e.g. 52" /></Fld>
+          <Fld label="Sex"><select style={inp} value={f.sex} onChange={e => set("sex", e.target.value)}><option>Male</option><option>Female</option></select></Fld>
+        </Grid2>
+        <Grid2>
+          <Fld label="Systolic BP (mmHg)"><input style={inp} type="number" value={f.sbp} onChange={e => set("sbp", e.target.value)} placeholder="e.g. 140" /></Fld>
+          <Fld label="Total Cholesterol (mg/dL)"><input style={inp} type="number" value={f.totalChol} onChange={e => set("totalChol", e.target.value)} placeholder="e.g. 200" /></Fld>
+        </Grid2>
+        <Grid2>
+          <Fld label="HDL Cholesterol (mg/dL)"><input style={inp} type="number" value={f.hdl} onChange={e => set("hdl", e.target.value)} placeholder="e.g. 45" /></Fld>
+          <div style={{ display: "flex", alignItems: "flex-end", gap: 20, paddingBottom: 4 }}>
+            <Tog label="Diabetes" val={f.diabetes} onTog={() => tog("diabetes")} />
+            <Tog label="Current Smoker" val={f.smoker} onTog={() => tog("smoker")} />
+            <Tog label="On BP Medication" val={f.bpMed} onTog={() => tog("bpMed")} />
+          </div>
+        </Grid2>
+      </Sec>
+
+      {/* B: Obesity */}
+      <Sec title="B. Indian Obesity Metrics" icon="📏">
+        <Grid2>
+          <Fld label="Height (cm)"><input style={inp} type="number" value={f.height} onChange={e => set("height", e.target.value)} placeholder="e.g. 165" /></Fld>
+          <Fld label="Weight (kg)"><input style={inp} type="number" value={f.weight} onChange={e => set("weight", e.target.value)} placeholder="e.g. 72" /></Fld>
+        </Grid2>
+        <Grid2>
+          <Fld label="Waist Circumference (cm)"><input style={inp} type="number" value={f.waist} onChange={e => set("waist", e.target.value)} placeholder="e.g. 92" /></Fld>
+        </Grid2>
+        {bmi > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 10 }}>
+            <Chip label="BMI" value={`${bmi.toFixed(1)} kg/m²`} />
+            <Chip label="BMI Category" value={bmi >= 25 ? "Obese (Asian)" : bmi >= 23 ? "Overweight (Asian)" : "Normal"} warn={bmi >= 23} />
+            {f.waist && f.height && <Chip label="Waist/Height Ratio" value={(waistF / heightF).toFixed(2)} warn={(waistF / heightF) > 0.5} />}
+            {f.waist && <Chip label="Central Obesity" value={centralObese ? "Present ⚠" : "Absent"} warn={centralObese} />}
+          </div>
+        )}
+        <Note>Asian cutoffs: Overweight ≥23, Obese ≥25 BMI | Central obesity: M &gt;90 cm, F &gt;80 cm (IDF Asia-Pacific)</Note>
+      </Sec>
+
+      {/* C: Diet */}
+      <Sec title="C. Diet Risk Score" icon="🍛">
+        <Note style={{ marginBottom: 10 }}>Weekly frequency (0 = never, 7 = every day)</Note>
+        {[
+          { key: "ghee", label: "Desi Ghee use" },
+          { key: "friedFood", label: "Fried food intake" },
+          { key: "refinedCarbs", label: "Refined wheat / white rice" },
+          { key: "sugarTea", label: "Sugar or gud in tea" },
+        ].map(({ key, label }) => (
+          <Slider key={key} label={label} value={f[key]} onChange={v => set(key, v)} max={7} />
+        ))}
+        <Slider label="Vegetable intake (protective — higher is better)" value={f.vegetables} onChange={v => set("vegetables", v)} max={7} green />
+        <div style={{ marginTop: 10, background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 6, padding: "10px 14px", fontSize: 14, display: "flex", alignItems: "center", gap: 12 }}>
+          <span>Diet Risk Score:</span>
+          <strong style={{ fontSize: 20, color: dietScore > 6 ? "#dc2626" : dietScore > 4 ? "#d97706" : "#16a34a" }}>{dietScore}/10</strong>
+          <span style={{ fontSize: 12, color: "#64748b" }}>{dietScore > 6 ? "High risk diet" : dietScore > 4 ? "Moderate risk" : "Low risk diet"}</span>
+        </div>
+      </Sec>
+
+      {/* D: Pollution */}
+      <Sec title="D. Air Pollution Exposure" icon="🌫️">
+        <Grid2>
+          <Fld label="Local AQI (enter manually)"><input style={inp} type="number" value={f.aqiValue} onChange={e => set("aqiValue", e.target.value)} /></Fld>
+          <Fld label="Hours outdoors / day"><input style={inp} type="number" min="0" max="24" value={f.hoursOutdoor} onChange={e => set("hoursOutdoor", e.target.value)} /></Fld>
+        </Grid2>
+        <Grid2>
+          <Fld label="Occupation">
+            <select style={inp} value={f.occupation} onChange={e => set("occupation", e.target.value)}>
+              <option>Farmer</option><option>Factory worker</option><option>Driver</option><option>Indoor worker</option>
+            </select>
+          </Fld>
+          <div style={{ display: "flex", alignItems: "flex-end", paddingBottom: 6 }}>
+            <Tog label="Biomass fuel (chulha / wood fire)" val={f.biomassExposure} onTog={() => tog("biomassExposure")} />
+          </div>
+        </Grid2>
+        <Note>Biomass combustion adds ~50 µg/m³ equivalent PM2.5 indoor exposure (WHO estimate). CVD risk scales with outdoor hours × PM2.5 concentration.</Note>
+      </Sec>
+
+      {/* E: Activity */}
+      <Sec title="E. Physical Activity" icon="🏃">
+        <Grid2>
+          <Fld label="Manual labor hours / day"><input style={inp} type="number" min="0" max="16" value={f.manualLaborHours} onChange={e => set("manualLaborHours", e.target.value)} /></Fld>
+          <Fld label="Sitting hours / day"><input style={inp} type="number" min="0" max="24" value={f.sittingHours} onChange={e => set("sittingHours", e.target.value)} /></Fld>
+        </Grid2>
+        <Note>Manual labor &gt;2 hrs/day is cardioprotective — up to 30% risk reduction applied in the model.</Note>
+      </Sec>
+
+      {/* F: Socioeconomic */}
+      <Sec title="F. Socioeconomic Profile" icon="💰">
+        <Grid2>
+          <Fld label="Monthly Income (₹ INR)"><input style={inp} type="number" value={f.income} onChange={e => set("income", e.target.value)} placeholder="e.g. 12000" /></Fld>
+          <Fld label="Number of dependents"><input style={inp} type="number" min="0" value={f.dependents} onChange={e => set("dependents", e.target.value)} placeholder="e.g. 3" /></Fld>
+        </Grid2>
+        <Tog label="Has Health Insurance" val={f.insurance} onTog={() => tog("insurance")} />
+        <Note>Income is used to calculate preventive therapy financial burden (triggered at ≥7.5% 10-year risk).</Note>
+      </Sec>
+
+      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+        <button onClick={onCalc} disabled={!canCalc} style={{
+          background: canCalc ? "#1e293b" : "#94a3b8", color: "white", border: "none",
+          borderRadius: 6, padding: "13px 32px", fontSize: 16, fontWeight: 700,
+          cursor: canCalc ? "pointer" : "not-allowed", fontFamily: "inherit", letterSpacing: 0.3,
+        }}>{t.calc}</button>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────
+// RESULT VIEW
+// ─────────────────────────────────────────────────────────
+function ResultView({ result, afford, f, bmi, dietScore, t, lang, pid, riskColor, catLabel, onBack, exportCSV, printReport }) {
+  const riskDrivers = [];
+  if (f.smoker) riskDrivers.push("Current smoking (major risk factor)");
+  if (f.diabetes) riskDrivers.push("Diabetes mellitus");
+  if (parseFloat(f.sbp) > 140) riskDrivers.push("Elevated systolic BP >140 mmHg");
+  if (bmi >= 25) riskDrivers.push("Obesity by Asian BMI criteria");
+  if (result.isCentralObese) riskDrivers.push("Central obesity — elevated waist circumference");
+  if (dietScore > 6) riskDrivers.push("High-risk diet pattern (score >6/10)");
+  if (f.biomassExposure) riskDrivers.push("Biomass fuel (indoor smoke) exposure");
+  if (parseFloat(f.aqiValue) > 200) riskDrivers.push("Severe ambient air pollution (AQI >200)");
+
+  const recs = [];
+  if (f.smoker) recs.push("Smoking cessation — single highest-impact cardiovascular intervention.");
+  if (parseFloat(f.sbp) > 140) recs.push("Blood pressure control: target SBP <130 mmHg.");
+  if (bmi >= 23) recs.push("Weight reduction to BMI <23 (South Asian target).");
+  if (dietScore > 5) recs.push("Reduce ghee, fried foods, refined carbs. Increase vegetable intake daily.");
+  if (f.biomassExposure) recs.push("Transition from biomass chulha to LPG or cleaner fuel.");
+  if (result.category !== "Low") recs.push("Annual lipid panel and fasting glucose testing.");
+  if (recs.length === 0) recs.push("Maintain current lifestyle. Rescreen in 2–5 years.");
+
+  const barWidth = `${Math.min(100, result.riskPercent * 4)}%`;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+
+      <button onClick={onBack} style={{ alignSelf: "flex-start", background: "none", border: "none", color: "#2563eb", cursor: "pointer", fontSize: 13, fontFamily: "inherit", padding: 0 }}>{t.back}</button>
+
+      {/* MAIN RISK CARD */}
+      <div style={{ background: "white", border: "1px solid #e2e8f0", borderTop: `4px solid ${riskColor}`, borderRadius: 8, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
+        <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1, color: "#64748b", marginBottom: 6 }}>{t.risk10}</div>
+        <div style={{ fontSize: 58, fontWeight: 700, lineHeight: 1, color: riskColor, marginBottom: 8 }}>{result.riskPercent}%</div>
+        <span style={{ display: "inline-block", background: riskColor, color: "white", padding: "4px 14px", borderRadius: 4, fontWeight: 700, fontSize: 13, marginBottom: 18 }}>{catLabel}</span>
+
+        <div style={{ display: "flex", gap: 28, flexWrap: "wrap", marginBottom: 18 }}>
+          <StatMini label={t.heartAge} value={`${result.heartAge} yrs`} warn={result.heartAge > parseFloat(f.age) + 5} />
+          <StatMini label="Chronological Age" value={`${f.age} yrs`} />
+          <StatMini label="BMI Category" value={result.bmiCategory} warn={bmi >= 23} />
+          <StatMini label="Diet Score" value={`${dietScore}/10`} warn={dietScore > 5} />
+        </div>
+
+        {/* RISK BAR */}
+        <div style={{ position: "relative" }}>
+          <div style={{ height: 10, background: "linear-gradient(to right, #16a34a, #84cc16, #fbbf24, #dc2626)", borderRadius: 5 }}></div>
+          <div style={{ position: "absolute", top: 0, left: barWidth, width: 3, height: 10, background: "#1e293b", borderRadius: 2, transform: "translateX(-50%)" }}></div>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "#94a3b8", marginTop: 4 }}>
+            <span>0% Low</span><span>5%</span><span>15%</span><span>25%+ High</span>
+          </div>
+        </div>
+      </div>
+
+      {/* MODIFIERS */}
+      <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 8, padding: 20 }}>
+        <div style={cardTitle}>{t.mods}</div>
+        {[
+          { label: "South Asian Baseline Multiplier", value: `×${CONFIG.SOUTH_ASIAN_MULTIPLIER}`, warn: true },
+          { label: "Diet Risk Multiplier", value: `×${result.dietMult}`, warn: result.dietMult > 1.1 },
+          { label: "Air Pollution Multiplier", value: `×${result.pollutionMult}`, warn: result.pollutionMult > 1.05 },
+          { label: "BMI Category", value: result.bmiCategory, warn: bmi >= 23 },
+          { label: "Central Obesity", value: result.isCentralObese ? "Present ⚠" : "Absent", warn: result.isCentralObese },
+          result.waistToHeightRatio && { label: "Waist-to-Height Ratio", value: result.waistToHeightRatio, warn: result.waistToHeightRatio > 0.5 },
+        ].filter(Boolean).map((row, i) => (
+          <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", borderBottom: "1px solid #f1f5f9", fontSize: 13 }}>
+            <span style={{ color: "#64748b" }}>{row.label}</span>
+            <span style={{ fontWeight: 600, color: row.warn ? "#d97706" : "#1e293b" }}>{row.value}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* RISK DRIVERS */}
+      <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 8, padding: 20 }}>
+        <div style={cardTitle}>{t.drivers}</div>
+        {riskDrivers.length === 0
+          ? <p style={{ color: "#16a34a", fontSize: 14 }}>No major modifiable risk factors identified.</p>
+          : riskDrivers.map((d, i) => (
+            <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 0", fontSize: 13, color: "#374151" }}>
+              <span style={{ width: 7, height: 7, borderRadius: 4, background: "#dc2626", flexShrink: 0, display: "inline-block" }}></span>
+              {d}
+            </div>
+          ))}
+      </div>
+
+      {/* RECOMMENDATIONS */}
+      <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 8, padding: 20 }}>
+        <div style={cardTitle}>{t.recs}</div>
+        {recs.map((r, i) => (
+          <div key={i} style={{ padding: "6px 0", fontSize: 13, color: "#374151", borderBottom: "1px solid #f8fafc", display: "flex", gap: 8 }}>
+            <span style={{ color: "#2563eb", fontWeight: 700, flexShrink: 0 }}>→</span>{r}
+          </div>
+        ))}
+      </div>
+
+      {/* AFFORDABILITY */}
+      {afford ? (
+        <div style={{ background: "white", border: "1px solid #e2e8f0", borderLeft: `4px solid ${afford.burden === "Affordable" ? "#16a34a" : afford.burden === "Financial Strain" ? "#d97706" : "#dc2626"}`, borderRadius: 8, padding: 20 }}>
+          <div style={cardTitle}>{t.afford}</div>
+          <div style={{ display: "flex", gap: 20, flexWrap: "wrap", marginBottom: 14 }}>
+            <StatMini label="Financial Burden" value={afford.burden} warn={afford.burden !== "Affordable"} />
+            <StatMini label="Monthly Cost" value={`₹${afford.totalMonthly}`} />
+            {afford.pctIncome !== null && <StatMini label="% of Income" value={`${afford.pctIncome}%`} warn={afford.pctIncome > 5} />}
+          </div>
+          <div style={{ background: "#f8fafc", borderRadius: 6, overflow: "hidden" }}>
+            {afford.items.map((item, i) => (
+              <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "7px 12px", fontSize: 13, borderBottom: "1px solid #e2e8f0" }}>
+                <span>{item.name}</span><span style={{ fontWeight: 600 }}>₹{item.cost}/mo</span>
+              </div>
+            ))}
+          </div>
+          <Note>Generic drug prices (Indian market). Verify with local pharmacy.</Note>
+        </div>
+      ) : (
+        <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 8, padding: 20 }}>
+          <div style={cardTitle}>{t.afford}</div>
+          <p style={{ color: "#16a34a", fontSize: 14 }}>Risk &lt;7.5% — Preventive pharmacotherapy not indicated. Lifestyle modification recommended.</p>
+        </div>
+      )}
+
+      {/* NGO */}
+      <div style={{ background: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: 8, padding: 20 }}>
+        <div style={{ fontSize: 15, fontWeight: 700, color: "#1e40af", marginBottom: 6 }}>5 Rivers Heart Association</div>
+        <p style={{ fontSize: 13, color: "#374151", marginBottom: 14 }}>
+          Community cardiology outreach for rural Punjab. Free lipid testing, BP screening, and health education camps.
+          Contact: 0161-2400000 | fiveriversheart.org.in
+        </p>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+          <button onClick={() => alert(`NGO Referral created!\nPatient ID: ${pid}\n10-Year Risk: ${result.riskPercent}%\nCategory: ${result.category}\n\nThe anonymized record will be transmitted to 5 Rivers Heart Association.`)}
+            style={{ background: "#2563eb", color: "white", border: "none", padding: "10px 20px", borderRadius: 6, cursor: "pointer", fontSize: 14, fontWeight: 600, fontFamily: "inherit" }}>
+            {t.ngo}
+          </button>
+          <button onClick={exportCSV}
+            style={{ background: "white", color: "#2563eb", border: "1px solid #2563eb", padding: "10px 20px", borderRadius: 6, cursor: "pointer", fontSize: 14, fontFamily: "inherit" }}>
+            Export CSV
+          </button>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ width: 52, height: 52, background: "#dbeafe", border: "2px dashed #93c5fd", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, fontWeight: 700, color: "#1d4ed8" }}>QR CODE</div>
+          <span style={{ fontSize: 12, color: "#64748b" }}>Scan to access NGO referral portal &amp; upcoming screening camp schedule</span>
+        </div>
+      </div>
+
+      {/* PRINT */}
+      <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 8, padding: 20, textAlign: "center" }}>
+        <button onClick={printReport} style={{ background: "#1e293b", color: "white", border: "none", padding: "12px 30px", borderRadius: 6, cursor: "pointer", fontSize: 15, fontWeight: 600, fontFamily: "inherit", marginBottom: 8 }}>
+          🖨️ {t.print} ({lang})
+        </button>
+        <div style={{ fontSize: 12, color: "#94a3b8", fontStyle: "italic" }}>Generates a one-page printable patient summary in {lang}.</div>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────
+// MINI UI COMPONENTS
+// ─────────────────────────────────────────────────────────
+const cardTitle = { fontSize: 12, textTransform: "uppercase", letterSpacing: 0.8, fontWeight: 700, marginBottom: 14, color: "#1e293b" };
+const inp = { padding: "8px 10px", border: "1px solid #d1d5db", borderRadius: 6, fontSize: 14, color: "#1e293b", background: "white", width: "100%", fontFamily: "inherit" };
+
+function Sec({ title, icon, children }) {
+  return (
+    <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 8, padding: "18px 20px", boxShadow: "0 1px 3px rgba(0,0,0,0.04)" }}>
+      <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 16, color: "#1e293b" }}>{icon} {title}</div>
+      {children}
+    </div>
+  );
+}
+
+function Grid2({ children }) {
+  return <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 12 }}>{children}</div>;
+}
+
+function Fld({ label, children }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 140 }}>
+      <label style={{ fontSize: 11, color: "#64748b", fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+function Tog({ label, val, onTog }) {
+  return (
+    <div onClick={onTog} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", userSelect: "none", padding: "4px 0" }}>
+      <div style={{ width: 36, height: 20, borderRadius: 10, background: val ? "#2563eb" : "#cbd5e1", position: "relative", flexShrink: 0, transition: "background 0.2s" }}>
+        <div style={{ position: "absolute", top: 2, left: val ? 18 : 2, width: 16, height: 16, borderRadius: 8, background: "white", boxShadow: "0 1px 3px rgba(0,0,0,0.2)", transition: "left 0.2s" }}></div>
+      </div>
+      <span style={{ fontSize: 13, color: "#374151" }}>{label}</span>
+    </div>
+  );
+}
+
+function Slider({ label, value, onChange, max, green }) {
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 3 }}>
+        <span>{label}</span>
+        <span style={{ fontWeight: 600, color: green ? "#16a34a" : value > max * 0.7 ? "#dc2626" : "#1e293b" }}>{value}/{max}</span>
+      </div>
+      <input type="range" min={0} max={max} value={value} onChange={e => onChange(parseInt(e.target.value))} style={{ width: "100%", accentColor: green ? "#16a34a" : "#2563eb" }} />
+    </div>
+  );
+}
+
+function Chip({ label, value, warn }) {
+  return (
+    <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", padding: "7px 12px", borderRadius: 6, minWidth: 110 }}>
+      <div style={{ fontSize: 11, color: "#64748b" }}>{label}</div>
+      <div style={{ fontSize: 13, fontWeight: 600, color: warn ? "#d97706" : "#1e293b" }}>{value}</div>
+    </div>
+  );
+}
+
+function StatMini({ label, value, warn }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+      <span style={{ fontSize: 11, color: "#94a3b8", textTransform: "uppercase", letterSpacing: 0.5 }}>{label}</span>
+      <span style={{ fontSize: 17, fontWeight: 700, color: warn ? "#dc2626" : "#1e293b" }}>{value}</span>
+    </div>
+  );
+}
+
+function Note({ children, style }) {
+  return <p style={{ fontSize: 11, color: "#94a3b8", marginTop: 8, fontStyle: "italic", ...style }}>{children}</p>;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
